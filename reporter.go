@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sync"
 )
 
 // Reporter receives profiling data produced by QueryTracer. Implementations
@@ -18,9 +19,10 @@ type Reporter interface {
 }
 
 // WriterReporter writes indented JSON traces to Writer. If Writer is nil,
-// os.Stdout is used.
+// os.Stdout is used. Safe for concurrent use.
 type WriterReporter struct {
 	Writer io.Writer
+	mu     sync.Mutex
 }
 
 // Report implements Reporter.
@@ -34,6 +36,9 @@ func (r *WriterReporter) ReportBatch(_ context.Context, trace *TraceBatchData) {
 }
 
 func (r *WriterReporter) encode(v any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	w := r.Writer
 	if w == nil {
 		w = os.Stdout

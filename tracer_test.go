@@ -120,6 +120,28 @@ var _ = Describe("ParseQueryOptions", func() {
 		_, err := pgxprof.ParseQueryOptions("-- @analyze 5s\nSELECT 1")
 		Expect(err).NotTo(BeNil())
 	})
+
+	It("parses directives inside block comments", func() {
+		opts, err := pgxprof.ParseQueryOptions("/* @explain true @analyze true */ SELECT 1")
+		Expect(err).To(BeNil())
+		Expect(opts).NotTo(BeNil())
+		Expect(opts.Explain).To(BeTrue())
+		Expect(opts.Analyze).To(BeTrue())
+	})
+
+	It("parses directives case-insensitively", func() {
+		opts, err := pgxprof.ParseQueryOptions("-- @EXPLAIN TRUE\n-- @Analyze False\nSELECT 1")
+		Expect(err).To(BeNil())
+		Expect(opts).NotTo(BeNil())
+		Expect(opts.Explain).To(BeTrue())
+		Expect(opts.Analyze).To(BeFalse())
+	})
+
+	It("ignores directives inside SQL string literals", func() {
+		opts, err := pgxprof.ParseQueryOptions("SELECT '-- @explain true' AS txt, '/* @analyze true */' AS txt2")
+		Expect(err).To(BeNil())
+		Expect(opts).To(BeNil())
+	})
 })
 
 var _ = Describe("WriterReporter", func() {
@@ -142,6 +164,7 @@ var _ = Describe("WriterReporter", func() {
 		Expect(decoded.Traces).To(HaveLen(1))
 		Expect(decoded.Traces[0].ExecutionTime).To(Equal(0.5))
 		Expect(strings.Contains(buf.String(), "  ")).To(BeTrue())
+		Expect(buf.String()).NotTo(ContainSubstring(`"Args"`))
 	})
 
 	It("writes indented JSON for a batch", func() {
@@ -156,6 +179,53 @@ var _ = Describe("WriterReporter", func() {
 		var decoded pgxprof.TraceBatchData
 		Expect(json.Unmarshal(buf.Bytes(), &decoded)).To(Succeed())
 		Expect(decoded.Queries).To(HaveLen(2))
+	})
+
+	It("is safe for concurrent use without interleaving JSON", func() {
+		r := &pgxprof.WriterReporter{Writer: buf}
+		const workers = 16
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				r.Report(context.Background(), &pgxprof.TraceQueryData{
+					Query:  "SELECT 1",
+					Traces: []*pgxprof.QueryTrace{{ExecutionTime: 1.25}},
+				})
+			}()
+		}
+		wg.Wait()
+
+		dec := json.NewDecoder(buf)
+		count := 0
+		for dec.More() {
+			var decoded pgxprof.TraceQueryData
+			Expect(dec.Decode(&decoded)).To(Succeed())
+			Expect(decoded.Query).To(Equal("SELECT 1"))
+			count++
+		}
+		Expect(count).To(Equal(workers))
+	})
+})
+
+var _ = Describe("QueryTracer nil safety", func() {
+	It("does not panic on nil receiver, nil conn, or nil batch", func() {
+		ctx := context.Background()
+
+		var nilTracer *pgxprof.QueryTracer
+		Expect(func() {
+			nilTracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
+			nilTracer.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})
+		}).NotTo(Panic())
+
+		t := &pgxprof.QueryTracer{
+			Options: &pgxprof.QueryOptions{Explain: true, Analyze: true},
+		}
+		Expect(func() {
+			t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
+			t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: nil})
+		}).NotTo(Panic())
 	})
 })
 

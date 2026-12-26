@@ -33,36 +33,52 @@ func (x *QueryOptions) String() string {
 }
 
 var (
-	explainPattern = regexp.MustCompile(`@explain\s+(\S+)`)
-	analyzePattern = regexp.MustCompile(`@analyze\s+(\S+)`)
+	explainPattern = regexp.MustCompile(`(?i)@explain\s+(\S+)`)
+	analyzePattern = regexp.MustCompile(`(?i)@analyze\s+(\S+)`)
 )
 
-// ParseQueryOptions extracts `@explain`/`@analyze` directives from the query
-// text (typically in a leading SQL comment). It returns (nil, nil) when no
+func parseQueryDirectives(query string) (explain *bool, analyze *bool, err error) {
+	comments := extractComments(query)
+	if comments == "" {
+		return nil, nil, nil
+	}
+
+	if m := explainPattern.FindStringSubmatch(comments); m != nil {
+		v, err := strconv.ParseBool(m[1])
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid @explain value %q: %w", m[1], err)
+		}
+		explain = &v
+	}
+
+	if m := analyzePattern.FindStringSubmatch(comments); m != nil {
+		v, err := strconv.ParseBool(m[1])
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid @analyze value %q: %w", m[1], err)
+		}
+		analyze = &v
+	}
+
+	return explain, analyze, nil
+}
+
+// ParseQueryOptions extracts `@explain`/`@analyze` directives from SQL comments
+// in the query text (case-insensitive). It returns (nil, nil) when no
 // directives are present, and an error only when a directive has a malformed
 // value.
 func ParseQueryOptions(query string) (*QueryOptions, error) {
-	var opts *QueryOptions
-
-	if m := explainPattern.FindStringSubmatch(query); m != nil {
-		v, err := strconv.ParseBool(m[1])
-		if err != nil {
-			return nil, fmt.Errorf("invalid @explain value %q: %w", m[1], err)
-		}
-		opts = &QueryOptions{Explain: v}
+	explain, analyze, err := parseQueryDirectives(query)
+	if err != nil || (explain == nil && analyze == nil) {
+		return nil, err
 	}
 
-	if m := analyzePattern.FindStringSubmatch(query); m != nil {
-		v, err := strconv.ParseBool(m[1])
-		if err != nil {
-			return nil, fmt.Errorf("invalid @analyze value %q: %w", m[1], err)
-		}
-		if opts == nil {
-			opts = &QueryOptions{}
-		}
-		opts.Analyze = v
+	opts := &QueryOptions{}
+	if explain != nil {
+		opts.Explain = *explain
 	}
-
+	if analyze != nil {
+		opts.Analyze = *analyze
+	}
 	return opts, nil
 }
 

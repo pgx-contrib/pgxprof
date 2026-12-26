@@ -15,7 +15,7 @@ Query profiler for [pgx v5](https://github.com/jackc/pgx).
 - Inline SQL annotation directives control profiling per query
 - Decoded `QueryPlan` / `QueryTrace` Go structs ready for further processing
 - Pluggable `Reporter` interface with built-in JSON writer and `log/slog` sinks
-- Works with any `pgx`-compatible connection: `*pgx.Conn`, `*pgxpool.Pool`, or `pgx.Tx`
+- Works with `*pgx.Conn` and `*pgxpool.Pool` (queries inside an active `pgx.Tx` are automatically skipped to avoid interfering with the caller's transaction)
 
 ## Installation
 

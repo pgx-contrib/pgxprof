@@ -3,6 +3,7 @@ package pgxprof_test
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 
 	"github.com/jackc/pgx/v5"
@@ -10,36 +11,36 @@ import (
 	"github.com/pgx-contrib/pgxprof"
 )
 
-func ExampleQueryTracer() {
-	config, err := pgxpool.ParseConfig(os.Getenv("PGX_DATABASE_URL"))
+func ExampleNew() {
+	dsn := os.Getenv("PGX_DATABASE_URL")
+	if dsn == "" {
+		return
+	}
+
+	config, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		panic(err)
 	}
 
-	// install the tracer; per-query directives override these defaults
-	// -- @explain true
-	// -- @analyze true
-	config.ConnConfig.Tracer = &pgxprof.QueryTracer{
-		Options: &pgxprof.QueryOptions{
-			Explain: true,
-			Analyze: true,
-		},
-	}
+	config.ConnConfig.Tracer = pgxprof.New(
+		pgxprof.WithExplain(true),
+		pgxprof.WithAnalyze(true),
+		pgxprof.WithBuffers(true),
+		pgxprof.WithReporter(pgxprof.NewLoggerReporter(
+			pgxprof.WithLogger(slog.Default()),
+		)),
+	)
 
-	// create a new connection pool
-	pool, err := pgxpool.NewWithConfig(context.TODO(), config)
+	pool, err := pgxpool.NewWithConfig(context.Background(), config)
 	if err != nil {
 		panic(err)
 	}
-	// close the pool when the function returns
 	defer pool.Close()
 
-	// fetch all the customers
-	rows, err := pool.Query(context.TODO(), "SELECT first_name, last_name FROM customer")
+	rows, err := pool.Query(context.Background(), "-- name: ListCustomers\nSELECT first_name, last_name FROM customer")
 	if err != nil {
 		panic(err)
 	}
-	// close the rows when the function returns
 	defer rows.Close()
 
 	type Customer struct {
@@ -52,7 +53,6 @@ func ExampleQueryTracer() {
 		if err != nil {
 			panic(err)
 		}
-
 		fmt.Println(customer.FirstName)
 	}
 }

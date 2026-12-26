@@ -1,6 +1,7 @@
 package pgxprof
 
 import (
+	"context"
 	"strings"
 
 	"github.com/onsi/ginkgo/v2"
@@ -74,46 +75,93 @@ var _ = ginkgo.Describe("isDML", func() {
 
 var _ = ginkgo.Describe("resolveOptions", func() {
 	ginkgo.It("preserves default Explain when only @analyze is specified", func() {
-		q := &QueryTracer{Options: &QueryOptions{Explain: true, Analyze: false}}
-		opts := q.resolveOptions("-- @analyze true\nSELECT 1")
+		q := New(WithExplain(true), WithAnalyze(false))
+		opts, err := q.resolveOptions("-- @analyze true\nSELECT 1")
+		Expect(err).To(BeNil())
 		Expect(opts).NotTo(BeNil())
 		Expect(opts.Explain).To(BeTrue())
 		Expect(opts.Analyze).To(BeTrue())
 	})
 
 	ginkgo.It("preserves default Explain when @analyze false overrides default Analyze true", func() {
-		q := &QueryTracer{Options: &QueryOptions{Explain: true, Analyze: true}}
-		opts := q.resolveOptions("-- @analyze false\nSELECT 1")
+		q := New(WithExplain(true), WithAnalyze(true))
+		opts, err := q.resolveOptions("-- @analyze false\nSELECT 1")
+		Expect(err).To(BeNil())
 		Expect(opts).NotTo(BeNil())
 		Expect(opts.Explain).To(BeTrue())
 		Expect(opts.Analyze).To(BeFalse())
 	})
 
-	ginkgo.It("skips DML statements when Analyze is true", func() {
-		q := &QueryTracer{Options: &QueryOptions{Explain: true, Analyze: true}}
+	ginkgo.It("skips DML statements when Analyze is true by default", func() {
+		q := New(WithExplain(true), WithAnalyze(true))
 		Expect(q.resolveOptions("INSERT INTO t VALUES (1)")).To(BeNil())
 		Expect(q.resolveOptions("UPDATE t SET a = 1")).To(BeNil())
 		Expect(q.resolveOptions("DELETE FROM t")).To(BeNil())
 		Expect(q.resolveOptions("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d")).To(BeNil())
 	})
 
+	ginkgo.It("allows DML statements under Analyze when WithAllowDMLAnalyze(true) is set", func() {
+		q := New(WithExplain(true), WithAnalyze(true), WithAllowDMLAnalyze(true))
+		opts, err := q.resolveOptions("INSERT INTO t VALUES (1)")
+		Expect(err).To(BeNil())
+		Expect(opts).NotTo(BeNil())
+		Expect(opts.Explain).To(BeTrue())
+		Expect(opts.Analyze).To(BeTrue())
+	})
+
 	ginkgo.It("allows DML statements when Analyze is false", func() {
-		q := &QueryTracer{Options: &QueryOptions{Explain: true, Analyze: false}}
-		opts := q.resolveOptions("INSERT INTO t VALUES (1)")
+		q := New(WithExplain(true), WithAnalyze(false))
+		opts, err := q.resolveOptions("INSERT INTO t VALUES (1)")
+		Expect(err).To(BeNil())
 		Expect(opts).NotTo(BeNil())
 		Expect(opts.Explain).To(BeTrue())
 		Expect(opts.Analyze).To(BeFalse())
 	})
 
-	ginkgo.It("returns nil on malformed directive", func() {
-		q := &QueryTracer{Options: &QueryOptions{Explain: true}}
-		Expect(q.resolveOptions("-- @explain nope\nSELECT 1")).To(BeNil())
+	ginkgo.It("returns an error on malformed directive", func() {
+		q := New(WithExplain(true))
+		opts, err := q.resolveOptions("-- @explain nope\nSELECT 1")
+		Expect(opts).To(BeNil())
+		Expect(err).NotTo(BeNil())
+	})
+})
+
+var _ = ginkgo.Describe("filters and query name extraction", func() {
+	ginkgo.It("applies Accept, Ignore, AcceptEvent, IgnoreEvent, and IgnoreSQLContains", func() {
+		ctx := context.Background()
+
+		cfg := newConfig(
+			AcceptEvent("Query", "BatchQuery"),
+			IgnoreSQLContains("pg_catalog", "healthcheck"),
+		)
+		Expect(cfg.matches(ctx, Event{Message: "Query", SQL: "SELECT 1"})).To(BeTrue())
+		Expect(cfg.matches(ctx, Event{Message: "Batch"})).To(BeFalse())
+		Expect(cfg.matches(ctx, Event{Message: "Query", SQL: "SELECT * FROM pg_catalog.pg_tables"})).To(BeFalse())
+
+		cfg2 := newConfig(
+			IgnoreEvent("Batch"),
+			Accept(func(_ context.Context, e Event) bool { return strings.HasPrefix(e.SQL, "SELECT") }),
+			Ignore(func(_ context.Context, e Event) bool { return strings.Contains(e.SQL, "secret") }),
+		)
+		Expect(cfg2.matches(ctx, Event{Message: "Batch"})).To(BeFalse())
+		Expect(cfg2.matches(ctx, Event{Message: "Query", SQL: "SELECT 1"})).To(BeTrue())
+		Expect(cfg2.matches(ctx, Event{Message: "Query", SQL: "SELECT secret"})).To(BeFalse())
+		Expect(cfg2.matches(ctx, Event{Message: "Query", SQL: "INSERT INTO t VALUES (1)"})).To(BeFalse())
+	})
+
+	ginkgo.It("extracts query name using defaultNameRegexp when enabled", func() {
+		q := New()
+		Expect(q.extractQueryName("-- name: GetUser\nSELECT 1")).To(Equal("GetUser"))
+		Expect(q.extractQueryName("SELECT 1")).To(Equal(""))
+
+		qDisabled := New(WithQueryName(false))
+		Expect(qDisabled.extractQueryName("-- name: GetUser\nSELECT 1")).To(Equal(""))
 	})
 })
 
 var _ = ginkgo.Describe("internal helpers", func() {
 	ginkgo.It("reuses package-level defaultReporter when Reporter is nil", func() {
-		q := &QueryTracer{}
+		q := New()
 		Expect(q.reporter()).To(BeIdenticalTo(defaultReporter))
 	})
 

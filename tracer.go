@@ -1,3 +1,10 @@
+// Package pgxprof provides [QueryTracer], a PostgreSQL EXPLAIN query profiler
+// for pgx v5.
+//
+// Construct a tracer with [New] and functional [Option]s, then assign it to
+// [pgx.ConnConfig.Tracer] (directly or inside [pgxtrace.CompositeTracer]).
+// Synthetic EXPLAIN transactions are marked via [pgxtrace.WithInternalQuery] so
+// sibling tracers in [pgxtrace.CompositeTracer] are never re-entered.
 package pgxprof
 
 import (
@@ -6,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/pgx-contrib/pgxtrace"
 )
 
 var (
@@ -15,78 +23,100 @@ var (
 	defaultReporter Reporter = &WriterReporter{}
 )
 
-// QueryTracer profiles pgx queries by wrapping them in
-// EXPLAIN (ANALYZE, FORMAT JSON) and reporting the decoded plan.
+// QueryTracer profiles pgx queries by wrapping them in EXPLAIN (FORMAT JSON)
+// and reporting the decoded plan. Create instances with [New].
 //
 // Profiling runs synchronously before the real query executes, roughly
-// doubling per-query latency. QueryTracer is intended for development and
-// debugging, not production hot paths.
+// doubling per-query latency when Analyze is enabled. QueryTracer is intended
+// for development and debugging, not production hot paths.
 //
 // Queries executed inside an already-active transaction (pgx.Tx) are skipped
 // so profiling never interferes with or rolls back the caller's transaction.
 type QueryTracer struct {
-	// Options is the default set of EXPLAIN options applied to every
-	// profilable statement. Per-query directives such as
-	//
-	//	-- @explain true
-	//	-- @analyze true
-	//
-	// override these defaults for the statement in which they appear.
-	// When Options is nil and no directives are present, the statement
-	// is not profiled.
-	Options *QueryOptions
-	// Reporter receives the captured traces. When nil, a shared
-	// WriterReporter that writes JSON to os.Stdout is used.
-	Reporter Reporter
-	// IncludeArgs controls whether bound query arguments are attached to
-	// reported TraceQueryData. Disabled by default to avoid leaking
-	// sensitive values.
-	IncludeArgs bool
+	config *config
 }
 
-// TraceQueryStart implements pgx.QueryTracer.
+// New constructs a [*QueryTracer] configured with opts.
+func New(opts ...Option) *QueryTracer {
+	return &QueryTracer{config: newConfig(opts...)}
+}
+
+func (q *QueryTracer) cfg() *config {
+	if q == nil || q.config == nil {
+		return defaultConfig
+	}
+	return q.config
+}
+
+// TraceQueryStart implements [pgx.QueryTracer].
 func (q *QueryTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if q == nil {
+	if q == nil || pgxtrace.IsInternalQuery(ctx) {
 		return ctx
 	}
 	trace, err := q.traceQuery(ctx, conn, data)
-	if err != nil || trace == nil {
+	if err != nil {
+		q.handleError(ctx, err)
+		return ctx
+	}
+	if trace == nil {
 		return ctx
 	}
 	q.reporter().Report(ctx, trace)
 	return ctx
 }
 
-// TraceQueryEnd implements pgx.QueryTracer.
+// TraceQueryEnd implements [pgx.QueryTracer].
 func (q *QueryTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
 }
 
-// TraceBatchStart implements pgx.BatchTracer.
+// TraceBatchStart implements [pgx.BatchTracer].
 func (q *QueryTracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
-	if q == nil {
+	if q == nil || pgxtrace.IsInternalQuery(ctx) {
 		return ctx
 	}
 	trace, err := q.traceBatch(ctx, conn, data)
-	if err != nil || trace == nil {
+	if err != nil {
+		q.handleError(ctx, err)
+		return ctx
+	}
+	if trace == nil {
 		return ctx
 	}
 	q.reporter().ReportBatch(ctx, trace)
 	return ctx
 }
 
-// TraceBatchQuery implements pgx.BatchTracer.
+// TraceBatchQuery implements [pgx.BatchTracer].
 func (q *QueryTracer) TraceBatchQuery(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchQueryData) {
 }
 
-// TraceBatchEnd implements pgx.BatchTracer.
+// TraceBatchEnd implements [pgx.BatchTracer].
 func (q *QueryTracer) TraceBatchEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceBatchEndData) {
 }
 
 func (q *QueryTracer) reporter() Reporter {
-	if q.Reporter != nil {
-		return q.Reporter
+	if r := q.cfg().reporter; r != nil {
+		return r
 	}
 	return defaultReporter
+}
+
+func (q *QueryTracer) handleError(ctx context.Context, err error) {
+	if fn := q.cfg().errorHandler; fn != nil {
+		fn(ctx, err)
+	}
+}
+
+func (q *QueryTracer) extractQueryName(sql string) string {
+	cfg := q.cfg()
+	if !cfg.withQueryName || cfg.nameRegexp == nil {
+		return ""
+	}
+	m := cfg.nameRegexp.FindStringSubmatch(sql)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
 }
 
 func canProfileConn(conn *pgx.Conn) bool {
@@ -104,25 +134,30 @@ func canProfileConn(conn *pgx.Conn) bool {
 }
 
 func (q *QueryTracer) traceQuery(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) (*TraceQueryData, error) {
+	cfg := q.cfg()
+	if !cfg.matches(ctx, Event{Message: "Query", SQL: data.SQL}) {
+		return nil, nil
+	}
 	if !canProfileConn(conn) {
 		return nil, nil
 	}
 
-	opts := q.resolveOptions(data.SQL)
-	if opts == nil || !opts.Explain {
-		return nil, nil
+	opts, err := q.resolveOptions(data.SQL)
+	if err != nil || opts == nil || !opts.Explain {
+		return nil, err
 	}
 
-	tx, err := conn.Begin(ctx)
+	internalCtx := pgxtrace.WithInternalQuery(ctx)
+	tx, err := conn.Begin(internalCtx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(internalCtx)
 
 	explained := opts.String() + " " + data.SQL
 
 	var raw []byte
-	if err := tx.QueryRow(ctx, explained, data.Args...).Scan(&raw); err != nil {
+	if err := tx.QueryRow(internalCtx, explained, data.Args...).Scan(&raw); err != nil {
 		return nil, err
 	}
 
@@ -132,10 +167,11 @@ func (q *QueryTracer) traceQuery(ctx context.Context, conn *pgx.Conn, data pgx.T
 	}
 
 	res := &TraceQueryData{
+		Name:   q.extractQueryName(data.SQL),
 		Query:  data.SQL,
 		Traces: traces,
 	}
-	if q.IncludeArgs {
+	if cfg.withArgs {
 		res.Args = data.Args
 	}
 	return res, nil
@@ -148,6 +184,10 @@ type batchItem struct {
 }
 
 func (q *QueryTracer) traceBatch(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) (*TraceBatchData, error) {
+	cfg := q.cfg()
+	if !cfg.matches(ctx, Event{Message: "Batch"}) {
+		return nil, nil
+	}
 	if !canProfileConn(conn) || data.Batch == nil {
 		return nil, nil
 	}
@@ -157,7 +197,14 @@ func (q *QueryTracer) traceBatch(ctx context.Context, conn *pgx.Conn, data pgx.T
 		if queued == nil {
 			continue
 		}
-		opts := q.resolveOptions(queued.SQL)
+		if !cfg.matches(ctx, Event{Message: "BatchQuery", SQL: queued.SQL}) {
+			continue
+		}
+		opts, err := q.resolveOptions(queued.SQL)
+		if err != nil {
+			q.handleError(ctx, err)
+			continue
+		}
 		if opts == nil || !opts.Explain {
 			continue
 		}
@@ -171,33 +218,38 @@ func (q *QueryTracer) traceBatch(ctx context.Context, conn *pgx.Conn, data pgx.T
 		return nil, nil
 	}
 
-	tx, err := conn.Begin(ctx)
+	internalCtx := pgxtrace.WithInternalQuery(ctx)
+	tx, err := conn.Begin(internalCtx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(internalCtx)
 
 	out := &TraceBatchData{Queries: make([]*TraceQueryData, 0, len(items))}
 	for _, item := range items {
-		sp, err := tx.Begin(ctx)
+		sp, err := tx.Begin(internalCtx)
 		if err != nil {
+			q.handleError(ctx, err)
 			continue
 		}
 		var raw []byte
-		err = sp.QueryRow(ctx, item.explained, item.args...).Scan(&raw)
-		_ = sp.Rollback(ctx)
+		err = sp.QueryRow(internalCtx, item.explained, item.args...).Scan(&raw)
+		_ = sp.Rollback(internalCtx)
 		if err != nil {
+			q.handleError(ctx, err)
 			continue
 		}
 		traces, err := decodeTraces(raw)
 		if err != nil {
+			q.handleError(ctx, err)
 			continue
 		}
 		entry := &TraceQueryData{
+			Name:   q.extractQueryName(item.origSQL),
 			Query:  item.origSQL,
 			Traces: traces,
 		}
-		if q.IncludeArgs {
+		if cfg.withArgs {
 			entry.Args = item.args
 		}
 		out.Queries = append(out.Queries, entry)
@@ -211,42 +263,36 @@ func (q *QueryTracer) traceBatch(ctx context.Context, conn *pgx.Conn, data pgx.T
 // resolveOptions returns the effective QueryOptions for a statement.
 // Inline directives override individual fields of the tracer defaults. A
 // statement that is not profilable (DDL, empty, etc.) or is DML when Analyze
-// is enabled returns nil.
-func (q *QueryTracer) resolveOptions(sql string) *QueryOptions {
+// is enabled (unless WithAllowDMLAnalyze is set) returns (nil, nil).
+func (q *QueryTracer) resolveOptions(sql string) (*QueryOptions, error) {
 	stripped := stripComments(sql)
 	if !isProfilableStripped(stripped) {
-		return nil
+		return nil, nil
 	}
 	explain, analyze, err := parseQueryDirectives(sql)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
-	if explain == nil && analyze == nil {
-		if q.Options == nil {
-			return nil
-		}
-		opts := *q.Options
-		if !opts.Explain || (opts.Analyze && isDMLStripped(stripped)) {
-			return nil
-		}
-		return &opts
+	cfg := q.cfg()
+	if explain == nil && analyze == nil && !cfg.hasDefaultOpts {
+		return nil, nil
 	}
 
-	var opts QueryOptions
-	if q.Options != nil {
-		opts = *q.Options
-	}
+	opts := cfg.options
 	if explain != nil {
 		opts.Explain = *explain
 	}
 	if analyze != nil {
 		opts.Analyze = *analyze
 	}
-	if !opts.Explain || (opts.Analyze && isDMLStripped(stripped)) {
-		return nil
+	if !opts.Explain {
+		return nil, nil
 	}
-	return &opts
+	if opts.Analyze && !cfg.allowDMLAnalyze && isDMLStripped(stripped) {
+		return nil, nil
+	}
+	return &opts, nil
 }
 
 func isProfilable(query string) bool {
@@ -287,8 +333,6 @@ func isDMLStripped(stripped string) bool {
 		w3, _ := nextSQLWord(rest2)
 		return (w2 == "TABLE" && w3 == "AS") || (w2 == "MATERIALIZED" && w3 == "VIEW")
 	case "WITH":
-		// A CTE can wrap INSERT/UPDATE/DELETE/MERGE; scan tokens outside
-		// string literals and quoted identifiers.
 		return containsDMLKeyword(rest)
 	default:
 		return false
@@ -479,10 +523,13 @@ type TraceBatchData struct {
 
 // TraceQueryData contains the profiling output for a single query.
 type TraceQueryData struct {
+	// Name is the query name extracted from a leading SQL comment when
+	// [WithQueryName] is enabled.
+	Name string `json:"Name,omitempty"`
 	// Query is the original SQL as submitted by the caller, without the
 	// EXPLAIN prefix.
 	Query string `json:"Query"`
-	// Args is the argument list bound to the query when IncludeArgs is enabled.
+	// Args is the argument list bound to the query when [WithArgs] is enabled.
 	Args []any `json:"Args,omitempty"`
 	// Traces is the decoded EXPLAIN output.
 	Traces []*QueryTrace `json:"Traces"`

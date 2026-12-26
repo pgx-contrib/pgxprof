@@ -11,11 +11,13 @@ Query profiler for [pgx v5](https://github.com/jackc/pgx).
 
 ## Features
 
-- Transparent `EXPLAIN (ANALYZE, FORMAT JSON)` wrapping for `Query`, `QueryRow`, and `SendBatch`
-- Inline SQL annotation directives control profiling per query
-- Decoded `QueryPlan` / `QueryTrace` Go structs ready for further processing
-- Pluggable `Reporter` interface with built-in JSON writer and `log/slog` sinks
-- Works with `*pgx.Conn` and `*pgxpool.Pool` (queries inside an active `pgx.Tx` are automatically skipped to avoid interfering with the caller's transaction)
+- Transparent `EXPLAIN (FORMAT JSON)` wrapping for `Query`, `QueryRow`, and `SendBatch` with functional `With*` options (`WithExplain`, `WithAnalyze`, `WithBuffers`, `WithVerbose`, `WithCosts`, `WithSettings`, `WithWAL`, `WithTiming`)
+- Inline SQL comment directives (`@explain`, `@analyze`) that override defaults per statement
+- Composable event and SQL filters (`WithFilter`, `Accept`, `Ignore`, `AcceptEvent`, `IgnoreEvent`, `IgnoreSQLContains`)
+- Safe defaults: bound query arguments are omitted unless `WithArgs(true)` is set, DML statements are skipped under `Analyze` unless `WithAllowDMLAnalyze(true)` is set, and active `pgx.Tx` transactions are skipped automatically
+- Composes cleanly with [`pgxtrace`](https://github.com/pgx-contrib/pgxtrace): synthetic `BEGIN`/`EXPLAIN`/`ROLLBACK` contexts are marked via `pgxtrace.WithInternalQuery` so sibling tracers (`pgxotel`, `pgxslog`, `pgxprom`) are never re-entered
+- Decoded `QueryPlan` / `QueryTrace` Go structs with `int64` row/loop counts, index/filter/join metadata, and buffer statistics
+- Pluggable `Reporter` interface with thread-safe `WriterReporter` (JSON) and `LoggerReporter` (`log/slog` with configurable level, message, and context-logger resolution)
 
 ## Installation
 
@@ -33,24 +35,24 @@ if err != nil {
     panic(err)
 }
 
-config.ConnConfig.Tracer = &pgxprof.QueryTracer{
-    // Default options applied when a query has no inline annotations.
-    Options: &pgxprof.QueryOptions{
-        Explain: true,
-        Analyze: true,
-    },
-    // Defaults to a WriterReporter that prints JSON to stdout.
-    Reporter: &pgxprof.LoggerReporter{Logger: slog.Default()},
-}
+config.ConnConfig.Tracer = pgxprof.New(
+    pgxprof.WithExplain(true),
+    pgxprof.WithAnalyze(true),
+    pgxprof.WithBuffers(true),
+    pgxprof.WithReporter(pgxprof.NewLoggerReporter(
+        pgxprof.WithLogger(slog.Default()),
+    )),
+)
 
 pool, err := pgxpool.NewWithConfig(ctx, config)
 ```
 
 ### Per-query annotations
 
-Embed profiler directives in SQL comments. Annotations override the default `Options` for that statement:
+Embed profiler directives in SQL comments (`-- ...` or `/* ... */`). Directives override the matching default field for that statement:
 
 ```sql
+-- name: ActiveUsers
 -- @explain true
 -- @analyze true
 SELECT id, name FROM users WHERE active = true
@@ -106,18 +108,18 @@ PGX_DATABASE_URL=postgres://vscode@postgres:5432/pgxprof?sslmode=disable
 
 ```bash
 nix develop          # enter shell with Go
-go tool ginkgo run -r
+go tool ginkgo run -r --race
 ```
 
 ### Run tests
 
 ```bash
 # Unit tests only (no database required)
-go tool ginkgo run -r
+go tool ginkgo run -r --race
 
 # With integration tests
 export PGX_DATABASE_URL="postgres://localhost/pgxprof?sslmode=disable"
-go tool ginkgo run -r
+go tool ginkgo run -r --race
 ```
 
 ## License

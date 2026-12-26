@@ -135,21 +135,74 @@ func (q *QueryTracer) extractQueryName(sql string) string {
 	return m[1]
 }
 
-func canProfileConn(conn *pgx.Conn) bool {
-	if conn == nil {
-		return false
+type explainConn interface {
+	txStatus() byte
+	begin(ctx context.Context) (explainTx, error)
+}
+
+type explainTx interface {
+	begin(ctx context.Context) (explainTx, error)
+	queryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	rollback(ctx context.Context) error
+}
+
+type pgxExplainConn struct {
+	conn *pgx.Conn
+}
+
+func (p pgxExplainConn) txStatus() byte {
+	if p.conn == nil || p.conn.PgConn() == nil {
+		return 0
 	}
-	pgConn := conn.PgConn()
-	if pgConn == nil {
+	return p.conn.PgConn().TxStatus()
+}
+
+func (p pgxExplainConn) begin(ctx context.Context) (explainTx, error) {
+	tx, err := p.conn.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return pgxExplainTx{tx: tx}, nil
+}
+
+type pgxExplainTx struct {
+	tx pgx.Tx
+}
+
+func (p pgxExplainTx) begin(ctx context.Context) (explainTx, error) {
+	tx, err := p.tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return pgxExplainTx{tx: tx}, nil
+}
+
+func (p pgxExplainTx) queryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return p.tx.QueryRow(ctx, sql, args...)
+}
+
+func (p pgxExplainTx) rollback(ctx context.Context) error {
+	return p.tx.Rollback(ctx)
+}
+
+func canProfileConn(conn explainConn) bool {
+	if conn == nil {
 		return false
 	}
 	// Only profile when the connection is idle ('I'); skip when already
 	// inside an active ('T') or failed ('E') transaction so conn.Begin /
 	// tx.Rollback never corrupt the caller's transaction.
-	return pgConn.TxStatus() == 'I'
+	return conn.txStatus() == 'I'
 }
 
 func (q *QueryTracer) traceQuery(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) (*TraceQueryData, error) {
+	if conn == nil {
+		return nil, nil
+	}
+	return q.traceQueryWith(ctx, pgxExplainConn{conn: conn}, data)
+}
+
+func (q *QueryTracer) traceQueryWith(ctx context.Context, conn explainConn, data pgx.TraceQueryStartData) (*TraceQueryData, error) {
 	cfg := q.cfg()
 	if !cfg.matches(ctx, Event{Message: "Query", SQL: data.SQL}) {
 		return nil, nil
@@ -164,16 +217,16 @@ func (q *QueryTracer) traceQuery(ctx context.Context, conn *pgx.Conn, data pgx.T
 	}
 
 	internalCtx := withInternalQuery(ctx)
-	tx, err := conn.Begin(internalCtx)
+	tx, err := conn.begin(internalCtx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(internalCtx)
+	defer tx.rollback(internalCtx)
 
 	explained := opts.String() + " " + data.SQL
 
 	var raw []byte
-	if err := tx.QueryRow(internalCtx, explained, data.Args...).Scan(&raw); err != nil {
+	if err := tx.queryRow(internalCtx, explained, data.Args...).Scan(&raw); err != nil {
 		return nil, err
 	}
 
@@ -200,6 +253,13 @@ type batchItem struct {
 }
 
 func (q *QueryTracer) traceBatch(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) (*TraceBatchData, error) {
+	if conn == nil {
+		return nil, nil
+	}
+	return q.traceBatchWith(ctx, pgxExplainConn{conn: conn}, data)
+}
+
+func (q *QueryTracer) traceBatchWith(ctx context.Context, conn explainConn, data pgx.TraceBatchStartData) (*TraceBatchData, error) {
 	cfg := q.cfg()
 	if !cfg.matches(ctx, Event{Message: "Batch"}) {
 		return nil, nil
@@ -235,22 +295,22 @@ func (q *QueryTracer) traceBatch(ctx context.Context, conn *pgx.Conn, data pgx.T
 	}
 
 	internalCtx := withInternalQuery(ctx)
-	tx, err := conn.Begin(internalCtx)
+	tx, err := conn.begin(internalCtx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(internalCtx)
+	defer tx.rollback(internalCtx)
 
 	out := &TraceBatchData{Queries: make([]*TraceQueryData, 0, len(items))}
 	for _, item := range items {
-		sp, err := tx.Begin(internalCtx)
+		sp, err := tx.begin(internalCtx)
 		if err != nil {
 			q.handleError(ctx, err)
 			continue
 		}
 		var raw []byte
-		err = sp.QueryRow(internalCtx, item.explained, item.args...).Scan(&raw)
-		_ = sp.Rollback(internalCtx)
+		err = sp.queryRow(internalCtx, item.explained, item.args...).Scan(&raw)
+		_ = sp.rollback(internalCtx)
 		if err != nil {
 			q.handleError(ctx, err)
 			continue

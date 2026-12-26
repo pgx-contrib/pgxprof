@@ -322,11 +322,13 @@ var _ = Describe("LoggerReporter", func() {
 		Expect(strings.Count(buf.String(), "\n")).To(Equal(2))
 	})
 
-	It("is nil-safe for nil traces and nil context", func() {
+	It("is nil-safe for nil traces, nil context, and zero-value LoggerReporter", func() {
 		r := pgxprof.NewLoggerReporter(nil)
+		var zero pgxprof.LoggerReporter
 		Expect(func() {
 			r.Report(nil, nil)
 			r.ReportBatch(nil, nil)
+			zero.Report(nil, &pgxprof.TraceQueryData{Query: "SELECT 1"})
 		}).NotTo(Panic())
 	})
 })
@@ -364,8 +366,18 @@ var _ = Describe("QueryTracer nil & internal-query safety", func() {
 
 		Expect(func() {
 			t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
+			t.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
 			t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: nil})
+			t.TraceBatchQuery(ctx, nil, pgx.TraceBatchQueryData{})
+			t.TraceBatchEnd(ctx, nil, pgx.TraceBatchEndData{})
 		}).NotTo(Panic())
+
+		filtered := pgxprof.New(
+			pgxprof.WithExplain(true),
+			pgxprof.IgnoreEvent("Query", "Batch"),
+		)
+		Expect(filtered.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})).To(Equal(ctx))
+		Expect(filtered.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{})).To(Equal(ctx))
 	})
 })
 

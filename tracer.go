@@ -2,9 +2,9 @@
 // for pgx v5.
 //
 // Construct a tracer with [New] and functional [Option]s, then assign it to
-// [pgx.ConnConfig.Tracer] (directly or inside [pgxtrace.CompositeTracer]).
-// Synthetic EXPLAIN transactions are marked via [pgxtrace.WithInternalQuery] so
-// sibling tracers in [pgxtrace.CompositeTracer] are never re-entered.
+// [pgx.ConnConfig.Tracer] (directly or via [github.com/jackc/pgx/v5/multitracer]).
+// Synthetic EXPLAIN transactions are marked internally so QueryTracer never
+// re-enters itself.
 package pgxprof
 
 import (
@@ -13,8 +13,24 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/pgx-contrib/pgxtrace"
 )
+
+type internalQueryKey struct{}
+
+func withInternalQuery(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, internalQueryKey{}, true)
+}
+
+func isInternalQuery(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(internalQueryKey{}).(bool)
+	return v
+}
 
 var (
 	_ pgx.QueryTracer = (*QueryTracer)(nil)
@@ -50,7 +66,7 @@ func (q *QueryTracer) cfg() *config {
 
 // TraceQueryStart implements [pgx.QueryTracer].
 func (q *QueryTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if q == nil || pgxtrace.IsInternalQuery(ctx) {
+	if q == nil || isInternalQuery(ctx) {
 		return ctx
 	}
 	trace, err := q.traceQuery(ctx, conn, data)
@@ -71,7 +87,7 @@ func (q *QueryTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, _ pgx.TraceQ
 
 // TraceBatchStart implements [pgx.BatchTracer].
 func (q *QueryTracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
-	if q == nil || pgxtrace.IsInternalQuery(ctx) {
+	if q == nil || isInternalQuery(ctx) {
 		return ctx
 	}
 	trace, err := q.traceBatch(ctx, conn, data)
@@ -147,7 +163,7 @@ func (q *QueryTracer) traceQuery(ctx context.Context, conn *pgx.Conn, data pgx.T
 		return nil, err
 	}
 
-	internalCtx := pgxtrace.WithInternalQuery(ctx)
+	internalCtx := withInternalQuery(ctx)
 	tx, err := conn.Begin(internalCtx)
 	if err != nil {
 		return nil, err
@@ -218,7 +234,7 @@ func (q *QueryTracer) traceBatch(ctx context.Context, conn *pgx.Conn, data pgx.T
 		return nil, nil
 	}
 
-	internalCtx := pgxtrace.WithInternalQuery(ctx)
+	internalCtx := withInternalQuery(ctx)
 	tx, err := conn.Begin(internalCtx)
 	if err != nil {
 		return nil, err

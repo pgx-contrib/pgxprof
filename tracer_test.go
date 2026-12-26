@@ -15,7 +15,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/pgx-contrib/pgxprof"
-	"github.com/pgx-contrib/pgxtrace"
 )
 
 // ---------------------------------------------------------------------------
@@ -365,9 +364,7 @@ var _ = Describe("QueryTracer nil & internal-query safety", func() {
 
 		Expect(func() {
 			t.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
-			t.TraceQueryStart(pgxtrace.WithInternalQuery(ctx), nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
 			t.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: nil})
-			t.TraceBatchStart(pgxtrace.WithInternalQuery(ctx), nil, pgx.TraceBatchStartData{})
 		}).NotTo(Panic())
 	})
 })

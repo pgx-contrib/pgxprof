@@ -15,7 +15,7 @@ Query profiler for [pgx v5](https://github.com/jackc/pgx).
 - Inline SQL comment directives (`@explain`, `@analyze`) that override defaults per statement
 - Composable event and SQL filters (`WithFilter`, `Accept`, `Ignore`, `AcceptEvent`, `IgnoreEvent`, `IgnoreSQLContains`)
 - Safe defaults: bound query arguments are omitted unless `WithArgs(true)` is set, DML statements are skipped under `Analyze` unless `WithAllowDMLAnalyze(true)` is set, and active `pgx.Tx` transactions are skipped automatically
-- Composes cleanly with [`pgxtrace`](https://github.com/pgx-contrib/pgxtrace): synthetic `BEGIN`/`EXPLAIN`/`ROLLBACK` contexts are marked via `pgxtrace.WithInternalQuery` so sibling tracers (`pgxotel`, `pgxslog`, `pgxprom`) are never re-entered
+- Composes with [`github.com/jackc/pgx/v5/multitracer`](https://pkg.go.dev/github.com/jackc/pgx/v5/multitracer) alongside `pgxotel`, `pgxslog`, and `pgxprom` (use `IgnoreSQLContains("EXPLAIN")` on sibling tracers if you want to omit profiler `EXPLAIN` statements from logs/spans/metrics)
 - Decoded `QueryPlan` / `QueryTrace` Go structs with `int64` row/loop counts, index/filter/join metadata, and buffer statistics
 - Pluggable `Reporter` interface with thread-safe `WriterReporter` (JSON) and `LoggerReporter` (`log/slog` with configurable level, message, and context-logger resolution)
 

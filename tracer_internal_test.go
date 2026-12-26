@@ -168,4 +168,11 @@ var _ = ginkgo.Describe("internal helpers", func() {
 	ginkgo.It("rejects nil conn in canProfileConn", func() {
 		Expect(canProfileConn(nil)).To(BeFalse())
 	})
+
+	ginkgo.It("marks and detects internal query contexts for self-re-entrancy suppression", func() {
+		Expect(isInternalQuery(nil)).To(BeFalse())
+		Expect(isInternalQuery(context.Background())).To(BeFalse())
+		Expect(isInternalQuery(withInternalQuery(nil))).To(BeTrue())
+		Expect(isInternalQuery(withInternalQuery(context.Background()))).To(BeTrue())
+	})
 })
